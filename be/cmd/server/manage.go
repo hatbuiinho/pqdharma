@@ -20,6 +20,13 @@ func registerManagement(mux *http.ServeMux, db *pgxpool.Pool) {
 			http.Error(w, "Tên hoặc quyền truy cập không hợp lệ", 400)
 			return
 		}
+		if input.Visibility != "" || len(input.Emails) > 0 {
+			var owner string
+			if err := db.QueryRow(r.Context(), "SELECT COALESCE(owner_id,'') FROM recordings WHERE id=$1", r.PathValue("id")).Scan(&owner); err != nil || owner != currentUser(r).ID {
+				http.Error(w, "Chỉ chủ sở hữu được thay đổi quyền", 403)
+				return
+			}
+		}
 		tx, err := db.Begin(r.Context())
 		if err != nil {
 			http.Error(w, "Không lưu được", 500)
@@ -38,7 +45,7 @@ func registerManagement(mux *http.ServeMux, db *pgxpool.Pool) {
 				if err != nil {
 					break
 				}
-				tag, e := tx.Exec(r.Context(), "INSERT INTO recording_shares SELECT $1,id FROM app_users WHERE email=$2 ON CONFLICT DO NOTHING", r.PathValue("id"), strings.ToLower(strings.TrimSpace(email)))
+				tag, e := tx.Exec(r.Context(), "INSERT INTO recording_shares(recording_id,user_id) SELECT $1,id FROM app_users WHERE email=$2 ON CONFLICT DO NOTHING", r.PathValue("id"), strings.ToLower(strings.TrimSpace(email)))
 				err = e
 				if e == nil && tag.RowsAffected() == 0 {
 					http.Error(w, "Email được chia sẻ chưa có tài khoản hoặc bị lặp", 400)

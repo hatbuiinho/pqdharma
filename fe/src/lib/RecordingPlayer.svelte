@@ -1,7 +1,7 @@
 <script lang="ts">
  import Popup from '$lib/Popup.svelte';
  import Combobox from '$lib/Combobox.svelte';
- let owns=$state(false);
+ let canEdit=$state(false);
  import Topbar from '$lib/Topbar.svelte';
  import Icon from '$lib/Icon.svelte';
  import { online } from '$lib/network';
@@ -141,7 +141,7 @@
  }
  function metadata(){duration=audio.duration;current=Math.min(pendingPosition??current,Math.max(0,duration-0.1));audio.currentTime=current;pendingPosition=null;audio.playbackRate=rate;if(manualRange&&(manualRange.endMs>duration*1000||manualRange.startMs<0))manualRange=null}
  async function refreshJob(){
-  try{const access=await fetch(`/api/recordings/${encodeURIComponent(recordingId)}/access`);owns=access.ok&&(await access.json()).owned}catch{owns=false}
+  try{const access=await fetch(`/api/recordings/${encodeURIComponent(recordingId)}/access`);canEdit=access.ok&&(await access.json()).canEdit}catch{canEdit=false}
   const r=await fetch(`/api/recordings/${encodeURIComponent(recordingId)}/job`);
   if(r.ok){job=await r.json();jobError=''}
  }
@@ -154,7 +154,7 @@
      const r=await fetch(`/api/recordings/${encodeURIComponent(recordingId)}/transcript`,{signal:abort.signal});
      if(!r.ok)throw new Error('Không tải được lời. Kiểm tra backend đang chạy.');
      const data:Transcript=await r.json();if(disposed)return;
-     if(transcript&&(transcript.revision??0)!==(data.revision??0)){disableLoop();anchor=null;selectionEnd=null;manualRange=null}
+     if(transcript&&(transcript.revision??0)!==(data.revision??0)){pause();pendingPosition=current;disableLoop();anchor=null;selectionEnd=null;manualRange=null}
      const firstLoad=transcript===null;transcript=data;recordingTitle=data.title;loadedRevision=r.headers.get('X-PQ-Dharma-Offline')==='1'?'offline':marker;offlineReading=loadedRevision==='offline';
      if(firstLoad){
       ipaChoice=data.defaultIpaVoice??'en-gb';ipaDisplay=data.defaultIpaVoice??'';
@@ -169,9 +169,9 @@
    if(disposed||polling)return;polling=true;if(refreshForCache){loadedRevision='';refreshForCache=false}
    try{
     if(!navigator.onLine){offlineReading=true;loadedRevision='offline';if(!transcript)await loadTranscript('offline');syncError='';loading=false;return}
-    const access=await fetch(`/api/recordings/${encodeURIComponent(recordingId)}/access`,{signal:abort.signal});owns=access.ok&&(await access.json()).owned;
+    const access=await fetch(`/api/recordings/${encodeURIComponent(recordingId)}/access`,{signal:abort.signal});canEdit=access.ok&&(await access.json()).canEdit;
     const jr=await fetch(`/api/recordings/${encodeURIComponent(recordingId)}/job`,{signal:abort.signal});
-    if(jr.status===401||jr.status===403||jr.status===404){pause();transcript=null;owns=false;loading=false;syncError='Bài không tồn tại hoặc bạn chưa được cấp quyền. Đăng nhập từ Thư viện để xem bài riêng tư.';return}
+    if(jr.status===401||jr.status===403||jr.status===404){pause();transcript=null;canEdit=false;loading=false;syncError='Bài không tồn tại hoặc bạn chưa được cấp quyền. Đăng nhập từ Thư viện để xem bài riêng tư.';return}
     if(jr.ok){job=await jr.json();syncError='';if(job.kind==='ipa'&&job.status==='failed'){ipaPending=null;ipaError=job.error||'Không tạo được IPA.'}}else if(jr.status!==404)throw new Error('Không tải được trạng thái xử lý.');
     const marker=job.status==='ready' ? (job.id||'initial') : 'previous';
     if((job.status==='ready'||transcript===null&&(job.kind==='edit'||job.kind==='ipa'))&&loadedRevision!==marker){
@@ -203,8 +203,8 @@
  <main class="page-content">
   <div class="eyebrow mt-6">MỘT CHÚT TĨNH LẶNG MỖI NGÀY</div>
   <div class="title-row"><div class="min-w-0"><h1 class="text-[28px] sm:text-4xl font-semibold tracking-tight leading-tight">{recordingTitle}</h1><p class="mt-2 text-sm text-stone-500">Bản đọc tiếng Anh · Theo từng lời</p></div></div>
-  {#if transcript&&owns}<div class="import-actions"><button class="outline-btn" onclick={()=>showEditors=!showEditors}>{showEditors?'Ẩn sửa lời':'Chỉnh lời'}</button></div>{/if}
-  {#if job.status!=='ready'&&$online}<section class="panel mt-4" aria-live="polite"><div class="processing-heading"><p class="font-semibold">{stageNames[job.status]||job.status}</p><span class="processing-percent">{jobProgress}%</span></div><progress class="processing-progress" max="100" value={jobProgress} aria-label="Tiến độ xử lý bài" aria-valuetext={`${jobProgress}% · ${stageNames[job.status]||job.status}`}>{jobProgress}%</progress>{#if job.progressMessage}<p class="text-sm mt-2 text-stone-600">{job.progressMessage}</p>{/if}<p class="text-xs mt-2 text-stone-500">Tiến độ ước tính theo từng bước xử lý.</p><p class="text-sm mt-2 text-stone-600">{job.kind==='edit'?'Đang cập nhật đoạn lời; bạn vẫn có thể xem bản hiện tại.':'Bạn có thể đóng trang và quay lại. Bài được xử lý trong nền.'}</p>{#if job.status==='failed'&&owns}<p class="text-sm text-red-800 mt-2">{job.error||'Không xử lý được audio.'}</p><button class="outline-btn mt-3" disabled={!$online} onclick={retryJob}>Thử lại</button>{/if}{#if jobError}<p role="alert">{jobError}</p>{/if}</section>{/if}
+  {#if transcript&&canEdit}<div class="import-actions"><button class="outline-btn" onclick={()=>showEditors=!showEditors}>{showEditors?'Ẩn sửa lời':'Chỉnh lời'}</button></div>{/if}
+  {#if job.status!=='ready'&&$online}<section class="panel mt-4" aria-live="polite"><div class="processing-heading"><p class="font-semibold">{stageNames[job.status]||job.status}</p><span class="processing-percent">{jobProgress}%</span></div><progress class="processing-progress" max="100" value={jobProgress} aria-label="Tiến độ xử lý bài" aria-valuetext={`${jobProgress}% · ${stageNames[job.status]||job.status}`}>{jobProgress}%</progress>{#if job.progressMessage}<p class="text-sm mt-2 text-stone-600">{job.progressMessage}</p>{/if}<p class="text-xs mt-2 text-stone-500">Tiến độ ước tính theo từng bước xử lý.</p><p class="text-sm mt-2 text-stone-600">{job.kind==='edit'?'Đang cập nhật đoạn lời; bạn vẫn có thể xem bản hiện tại.':'Bạn có thể đóng trang và quay lại. Bài được xử lý trong nền.'}</p>{#if job.status==='failed'&&canEdit}<p class="text-sm text-red-800 mt-2">{job.error||'Không xử lý được audio.'}</p><button class="outline-btn mt-3" disabled={!$online} onclick={retryJob}>Thử lại</button>{/if}{#if jobError}<p role="alert">{jobError}</p>{/if}</section>{/if}
   {#if transcript}<section id="practice" class="practice-card">
    <div class="practice-heading"><div class="min-w-0"><div class="eyebrow">LUYỆN TỪNG ĐOẠN</div><p class="text-sm mt-2 text-stone-600 leading-relaxed" aria-live="polite">{selecting?(anchor===null?'Chạm từ bắt đầu trong lời kinh.':'Chạm từ cuối để hoàn tất.'):range?`${formatPrecise(range.startMs)} — ${formatPrecise(range.endMs)}`:'Chọn một đoạn lời để nghe lại.'}</p></div>
     <button class="outline-btn" disabled={!transcript} onclick={chooseWords}><Icon name={selecting?'x':'text-cursor-input'} size={18}/>{selecting?'Hủy':range?'Chọn lại':'Chọn đoạn'}</button>
@@ -226,12 +226,12 @@
        {@const index=tokenPositions.get(token.id)!}
        <button id={token.id} class="word" class:spoken={index===tokenIndex} class:chosen={(range!==null&&token.startMs<range.endMs&&token.endMs>range.startMs)||(selecting&&index===anchor)} onclick={()=>choose(index)} aria-label={`${selecting?'Chọn':'Nghe từ'} ${token.text}`} aria-pressed={index===tokenIndex}>{token.text}{#if showPhonetics && phonetic}<span class="phonetic" aria-hidden="true">{phonetic.type === 'ipa' ? `/${ipaStyle==='original'?phonetic.text:(phonetic.readable??phonetic.text.replaceAll('ɹ','r'))}/` : phonetic.text}</span>{/if}</button>{' '}
       {/each}
-     </p>{#if showEditors}<SegmentEditor {recordingId} {segment} busy={jobBusy||!$online} onqueued={editQueued} onlisten={()=>previewSegment(segment.startMs,segment.endMs)}/>{/if}</section>
+     </p>{#if showEditors&&canEdit}<SegmentEditor {recordingId} {segment} revision={transcript.revision??0} busy={jobBusy||!$online} onqueued={editQueued} onlisten={()=>previewSegment(segment.startMs,segment.endMs)}/>{/if}</section>
     {/each}
-   </div><p class="text-xs text-stone-500 mt-6 leading-6">Lời được tạo tự động · Phiên âm IPA chuẩn, có thể khác cách đọc trong audio.{#if tokens.some(t=>t.endEstimated)}<br/>Một số mốc thời gian được ước lượng; thao tác nghe từng từ có thể lệch nhẹ.{/if}<br/>{#if transcript.sourceUrl}<a class="underline" href={transcript.sourceUrl} target="_blank" rel="noreferrer">Xem bản gốc</a>{/if}</p>
+   </div><p class="text-xs text-stone-500 mt-6 leading-6">{transcript.language==='vi'?(tokens.some(t=>t.text.trim().includes(' '))?'Giọng đọc AI tiếng Việt · Bản này còn dùng mốc theo đoạn. Vào Thư viện → Quản lý → Tạo lại audio để căn từng chữ.':'Giọng đọc AI tiếng Việt · Tô sáng theo từng chữ đã căn thời gian.'):'Lời được tạo tự động · Phiên âm IPA chuẩn, có thể khác cách đọc trong audio.'}{#if tokens.some(t=>t.endEstimated)}<br/>Một số mốc thời gian được ước lượng; thao tác nghe từng từ có thể lệch nhẹ.{/if}<br/>{#if transcript.sourceUrl}<a class="underline" href={transcript.sourceUrl} target="_blank" rel="noreferrer">Xem bản gốc</a>{/if}</p>
   {/if}
  </main>
- {#if transcript}<audio bind:this={audio} src={`/api/recordings/${encodeURIComponent(recordingId)}/audio${recordingId==='sample'?'?v=sample-cbr-1':''}`} preload="metadata" onloadedmetadata={metadata} onseeking={seeking} onseeked={seeked} onended={()=>{if(!looping){playing=false;previewing=false}}} onerror={()=>{error=$online?'Không tải được audio.':'';playing=false}} onpause={()=>{if(!waiting)playing=false}} onplay={()=>playing=true}></audio>{/if}
+ {#if transcript}<audio bind:this={audio} src={`/api/recordings/${encodeURIComponent(recordingId)}/audio?v=${recordingId==='sample'?'sample-cbr-1-':''}${transcript.revision??0}`} preload="metadata" onloadedmetadata={metadata} onseeking={seeking} onseeked={seeked} onended={()=>{if(!looping){playing=false;previewing=false}}} onerror={()=>{error=$online?'Không tải được audio.':'';playing=false}} onpause={()=>{if(!waiting)playing=false}} onplay={()=>playing=true}></audio>{/if}
  {#if transcript}<footer class="player-dock"><div class="player-inner">
   {#if selecting||range}
    <div class="dock-practice">
@@ -261,8 +261,9 @@
   <fieldset><legend>Tốc độ phát</legend><div class="speed-options">{#each [.5,.75,1,1.25,1.5] as value}<button class="chip" class:chip-active={rate===value} aria-pressed={rate===value} onclick={()=>changeRate(value)}>{value}×</button>{/each}</div></fieldset>
   <div class="control-grid"><label>Số lượt lặp<Combobox label="Số lượt lặp" bind:value={repeats} onchange={()=>{disableLoop();save()}} options={[{value:0,label:"Liên tục"},{value:3,label:"3 lượt"},{value:5,label:"5 lượt"},{value:10,label:"10 lượt"}]}/></label><label>Nghỉ giữa lượt<Combobox label="Nghỉ giữa lượt" bind:value={gap} onchange={save} options={[{value:0,label:"Không nghỉ"},{value:.5,label:"0,5 giây"},{value:1,label:"1 giây"},{value:2,label:"2 giây"},{value:4,label:"4 giây"},{value:6,label:"6 giây"}]}/></label></div>
   <div class="control-grid"><label>Cỡ chữ<Combobox label="Cỡ chữ" bind:value={fontSize} onchange={save} options={[{value:20,label:"Nhỏ"},{value:22,label:"Vừa"},{value:26,label:"Lớn"},{value:30,label:"Rất lớn"}]}/></label><label class="scroll-setting"><input type="checkbox" bind:checked={autoScroll} onchange={()=>{followPaused=false;followForce=true;save()}}/>Tự cuộn theo lời</label></div>
+  {#if transcript?.language!=='vi'}
   <label>Cách hiển thị IPA<Combobox label="Cách hiển thị IPA" bind:value={ipaStyle} onchange={save} options={[{value:"readable",label:"IPA dễ đọc"},{value:"original",label:"IPA gốc"}]}/></label>
-  {#if transcript?.ipaEditable&&owns}
+  {#if transcript?.ipaEditable&&canEdit}
    <fieldset class="ipa-settings"><legend>Phiên âm IPA</legend>
     <label>Giọng IPA<Combobox label="Giọng IPA" bind:value={ipaChoice} onchange={chooseIPAVoice} disabled={ipaSaving} options={[{value:"en-gb",label:"Anh–Anh"},{value:"en-us",label:"Anh–Mỹ"}]}/></label>
     <p class="ipa-caption">{transcript.defaultIpaVoice?`Mặc định của bài: ${ipaLabels[transcript.defaultIpaVoice]}.`:'Bài này đang dùng IPA cũ, chưa xác định giọng.'}</p>
@@ -274,5 +275,6 @@
    </fieldset>
   {/if}
   <label class="scroll-setting"><input type="checkbox" bind:checked={showPhonetics} onchange={save}/>Hiển thị phiên âm IPA</label>
+  {/if}
  {#snippet footer()}<button type="button" class="primary-btn w-full" onclick={()=>{save();controls=false}}><Icon name="check" size={18}/>Xong</button>{/snippet}
 </Popup>

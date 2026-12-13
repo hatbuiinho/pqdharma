@@ -42,7 +42,7 @@ func testUserAccess(t *testing.T, db *pgxpool.Pool) {
 	check("GET", "owner", 200)
 	check("GET", "reader", 404)
 	db.Exec(ctx, "UPDATE recordings SET visibility='shared' WHERE id='private-test'")
-	db.Exec(ctx, "INSERT INTO recording_shares VALUES('private-test','reader')")
+	db.Exec(ctx, "INSERT INTO recording_shares(recording_id,user_id) VALUES('private-test','reader')")
 	check("GET", "reader", 200)
 	check("GET", "stranger", 404)
 	check("PATCH", "reader", 403)

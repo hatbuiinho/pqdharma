@@ -67,7 +67,7 @@ func main() {
 		if _, e = db.Exec(ctx, string(sql)); e != nil {
 			log.Fatal(e)
 		}
-		for _, path := range []string{"migrations/002_jobs.sql", "migrations/003_job_progress.sql", "migrations/004_ipa_voices.sql", "migrations/005_media.sql", "migrations/006_duration.sql", "migrations/007_users.sql", "migrations/008_user_status.sql", "migrations/009_user_name.sql"} {
+		for _, path := range []string{"migrations/002_jobs.sql", "migrations/003_job_progress.sql", "migrations/004_ipa_voices.sql", "migrations/005_media.sql", "migrations/006_duration.sql", "migrations/007_users.sql", "migrations/008_user_status.sql", "migrations/009_user_name.sql", "migrations/010_share_roles.sql", "migrations/011_pdf_previews.sql", "migrations/012_pdf_pages.sql"} {
 			migration, err := os.ReadFile(path)
 			if err != nil {
 				log.Fatal(err)
@@ -206,6 +206,7 @@ func main() {
 		}
 		go processAligned(ctx, db, phonetics.Generator{Voice: *ipaVoice, Overrides: overrides})
 		registerImportRoutes(mux, db, uploadDir, store)
+		go processPDFPreviews(ctx, db, uploadDir)
 		registerIPARoutes(mux, db)
 		registerShareRoutes(mux, db)
 		registerAuth(mux, db)
@@ -216,7 +217,7 @@ func main() {
 			send(w, []map[string]any{{"id": "sample", "title": t.Title, "language": t.Language, "recordingId": "sample", "status": "ready"}})
 			return
 		}
-		rows, err := db.Query(r.Context(), `SELECT r.id,s.title,s.language,COALESCE(j.status,r.status),COALESCE(j.progress,100),COALESCE(a.sha256,''),COALESCE(r.duration_ms,0),COALESCE(r.owner_id,''),r.visibility FROM recordings r JOIN sutras s ON s.id=r.sutra_id LEFT JOIN recording_assets a ON a.recording_id=r.id AND a.kind='thumbnails' LEFT JOIN LATERAL (SELECT status,progress FROM processing_jobs WHERE recording_id=r.id ORDER BY created_at DESC LIMIT 1) j ON true WHERE ((r.deleted_at IS NULL AND $2<>'trash') OR (r.deleted_at IS NOT NULL AND $2='trash')) AND (($2='mine' AND r.owner_id=$1) OR ($2='shared' AND r.visibility='shared' AND EXISTS(SELECT 1 FROM recording_shares WHERE recording_id=r.id AND user_id=$1)) OR ($2='public' AND r.visibility='public') OR ($2='trash' AND r.owner_id=$1)) ORDER BY r.id='sample' DESC,r.id`, currentUser(r).ID, libraryScope(r))
+		rows, err := db.Query(r.Context(), `SELECT r.id,s.title,s.language,COALESCE(j.status,r.status),COALESCE(j.progress,100),COALESCE(a.sha256,''),COALESCE(r.duration_ms,0),COALESCE(r.owner_id,''),r.visibility,COALESCE((SELECT role FROM recording_shares WHERE recording_id=r.id AND user_id=$1),'viewer') FROM recordings r JOIN sutras s ON s.id=r.sutra_id LEFT JOIN recording_assets a ON a.recording_id=r.id AND a.kind='thumbnails' LEFT JOIN LATERAL (SELECT status,progress FROM processing_jobs WHERE recording_id=r.id ORDER BY created_at DESC LIMIT 1) j ON true WHERE ((r.deleted_at IS NULL AND $2<>'trash') OR (r.deleted_at IS NOT NULL AND $2='trash')) AND (($2='mine' AND r.owner_id=$1) OR ($2='shared' AND r.visibility<>'private' AND EXISTS(SELECT 1 FROM recording_shares WHERE recording_id=r.id AND user_id=$1)) OR ($2='public' AND r.visibility='public') OR ($2='trash' AND r.owner_id=$1)) ORDER BY r.id='sample' DESC,r.id`, currentUser(r).ID, libraryScope(r))
 		if err != nil {
 			http.Error(w, "Không tải được thư viện", 500)
 			return
@@ -224,10 +225,10 @@ func main() {
 		defer rows.Close()
 		out := []map[string]any{}
 		for rows.Next() {
-			var id, title, language, status, thumbnailHash, ownerID, visibility string
+			var id, title, language, status, thumbnailHash, ownerID, visibility, role string
 			var progress int
 			var durationMs int64
-			if err := rows.Scan(&id, &title, &language, &status, &progress, &thumbnailHash, &durationMs, &ownerID, &visibility); err != nil {
+			if err := rows.Scan(&id, &title, &language, &status, &progress, &thumbnailHash, &durationMs, &ownerID, &visibility, &role); err != nil {
 				http.Error(w, "Không tải được thư viện", 500)
 				return
 			}
@@ -242,7 +243,7 @@ func main() {
 					thumbnailURL = fmt.Sprintf("/api/recordings/%s/thumbnail?v=%d", id, file.ModTime().UnixNano())
 				}
 			}
-			out = append(out, map[string]any{"owned": ownerID == currentUser(r).ID && ownerID != "", "visibility": visibility, "durationMs": durationMs, "thumbnailUrl": thumbnailURL, "id": id, "title": title, "language": language, "recordingId": id, "status": status, "progress": progress})
+			out = append(out, map[string]any{"owned": ownerID == currentUser(r).ID && ownerID != "", "role": role, "canEdit": ownerID == currentUser(r).ID && ownerID != "" || role == "editor", "visibility": visibility, "durationMs": durationMs, "thumbnailUrl": thumbnailURL, "id": id, "title": title, "language": language, "recordingId": id, "status": status, "progress": progress})
 		}
 		if rows.Err() != nil {
 			http.Error(w, "Không tải được thư viện", 500)
@@ -393,7 +394,7 @@ func readTranscript(ctx context.Context, db transcriptReader, recordingID string
 	}
 
 	rs.Close()
-	t.IPAEditable = true
+	t.IPAEditable = t.Language != "vi"
 	t.IPAVoices = []string{}
 	versions, err := db.Query(ctx, "SELECT voice FROM recording_ipa_versions WHERE recording_id=$1 AND revision=$2 ORDER BY voice", recordingID, t.Revision)
 	if err != nil {

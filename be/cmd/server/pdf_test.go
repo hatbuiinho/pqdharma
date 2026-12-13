@@ -58,3 +58,61 @@ func TestParseLongPDFProseWithoutLosingWords(t *testing.T) {
 		t.Fatal("chunking changed the text")
 	}
 }
+
+func TestVietnamesePDFLanguageAndVoices(t *testing.T) {
+	input := pdfImport{Title: "Kinh tiếng Việt", Language: "vi", Turns: []pdfTurn{{Speaker: "narrator", Text: "Nam mô Bổn Sư Thích Ca Mâu Ni Phật."}}, Voices: map[string]string{"narrator": "vi_mai_anh"}, Speed: 1}
+	if err := validatePDFImport(&input); err != nil {
+		t.Fatal(err)
+	}
+	input.Voices["narrator"] = "bf_emma"
+	if validatePDFImport(&input) == nil {
+		t.Fatal("Vietnamese text accepted English voice")
+	}
+	input.Language = "fr"
+	if validatePDFImport(&input) == nil {
+		t.Fatal("unsupported language accepted")
+	}
+}
+
+func TestVietnamesePDFSentenceOrderAndOCRDetection(t *testing.T) {
+	turns := parseVietnameseTurns([]string{"Nam mô Bổn Sư.\nThích Ca Mâu Ni Phật!", "Nguyện đem công đức này."})
+	if len(turns) != 2 || turns[0].Text != "Nam mô Bổn Sư. Thích Ca Mâu Ni Phật!" || turns[1].Text != "Nguyện đem công đức này." {
+		t.Fatalf("unexpected phrases: %+v", turns)
+	}
+	for _, turn := range turns {
+		if turn.Speaker != "narrator" {
+			t.Fatal("unexpected speaker")
+		}
+	}
+	if !needsOCR("\f 12") || !needsOCR("ký tự lỗi \ufffd") || needsOCR("Nam mô Bổn Sư Thích Ca Mâu Ni Phật.") {
+		t.Fatal("incorrect OCR selection")
+	}
+}
+
+func TestSplitLargeVietnamesePDFSpeech(t *testing.T) {
+	turns := make([]pdfTurn, 650)
+	for i := range turns {
+		turns[i] = pdfTurn{Speaker: "narrator", Text: strings.Repeat("ệ", 101)}
+	}
+	parts := splitPDFSpeech(turns)
+	if len(parts) < 2 {
+		t.Fatal("large document was not split")
+	}
+	count := 0
+	for _, part := range parts {
+		size := 0
+		for _, turn := range part {
+			size += len([]rune(turn.Text))
+			if turn != turns[count] {
+				t.Fatal("text or order changed")
+			}
+			count++
+		}
+		if size > 20000 || len(part) > 250 {
+			t.Fatal("unbounded speech part")
+		}
+	}
+	if count != len(turns) {
+		t.Fatal("lost turns")
+	}
+}

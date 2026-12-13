@@ -2,20 +2,16 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"dharma-player/internal/objectstore"
 	"encoding/json"
 	"fmt"
 	"image/jpeg"
-	"io"
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -25,16 +21,25 @@ type pdfTurn struct {
 	Text    string `json:"text"`
 }
 type pdfImport struct {
-	Thumbnail []byte            `json:"thumbnail,omitempty"`
-	Title     string            `json:"title"`
-	Filename  string            `json:"filename"`
-	Turns     []pdfTurn         `json:"turns"`
-	Voices    map[string]string `json:"voices"`
-	Speed     float64           `json:"speed"`
-	Gap       float64           `json:"gap"`
+	ReviewedText string            `json:"reviewedText,omitempty"`
+	Origin       string            `json:"origin,omitempty"`
+	OriginalText string            `json:"originalText,omitempty"`
+	Text         string            `json:"text,omitempty"`
+	SkipSymbols  bool              `json:"skipSymbols,omitempty"`
+	Language     string            `json:"language"`
+	PreviewID    string            `json:"previewId,omitempty"`
+	Thumbnail    []byte            `json:"thumbnail,omitempty"`
+	Title        string            `json:"title"`
+	Filename     string            `json:"filename"`
+	Turns        []pdfTurn         `json:"turns"`
+	Voices       map[string]string `json:"voices"`
+	Speed        float64           `json:"speed"`
+	Gap          float64           `json:"gap"`
 }
 
 var speakerLine = regexp.MustCompile(`(?i)^(woman|man|narrator)\s*:\s*(.*)$`)
+var vietnameseVoices = map[string]bool{"vi_thien_tam_duc": true, "vi_thien_minh": true, "vi_ngoc_huyen": true, "vi_ngoc_linh": true, "vi_my_duyen": true, "vi_duc_tri": true, "vi_mai_anh": true, "vi_hai_dang": true}
+
 var pdfVoices = map[string]bool{"bf_emma": true, "bf_isabella": true, "bm_george": true, "bm_lewis": true, "af_heart": true, "am_michael": true}
 
 func parsePDFTurns(text string) []pdfTurn {
@@ -74,6 +79,12 @@ func parsePDFTurns(text string) []pdfTurn {
 }
 
 func validatePDFImport(input *pdfImport) error {
+	if input.Language == "" {
+		input.Language = "en"
+	}
+	if input.Language != "en" && input.Language != "vi" {
+		return fmt.Errorf("Ngôn ngữ không hợp lệ")
+	}
 	if len(input.Thumbnail) > 250000 {
 		return fmt.Errorf("Ảnh bìa quá lớn")
 	}
@@ -87,8 +98,8 @@ func validatePDFImport(input *pdfImport) error {
 	if input.Title == "" || len([]rune(input.Title)) > 200 {
 		return fmt.Errorf("Tên bài cần từ 1 đến 200 ký tự")
 	}
-	if len(input.Turns) == 0 || len(input.Turns) > 300 {
-		return fmt.Errorf("Cần từ 1 đến 300 lượt đọc")
+	if len(input.Turns) == 0 || len(input.Turns) > 20000 {
+		return fmt.Errorf("Cần từ 1 đến 20.000 lượt đọc")
 	}
 	if input.Speed < .75 || input.Speed > 1.25 || input.Gap < 0 || input.Gap > 2 {
 		return fmt.Errorf("Tốc độ từ 0.75 đến 1.25; khoảng nghỉ từ 0 đến 2 giây")
@@ -105,148 +116,156 @@ func validatePDFImport(input *pdfImport) error {
 		if n == 0 || n > 4000 {
 			return fmt.Errorf("Mỗi lượt đọc cần từ 1 đến 4000 ký tự")
 		}
-		if !pdfVoices[input.Voices[turn.Speaker]] {
+		voice := input.Voices[turn.Speaker]
+		if (input.Language == "vi" && !vietnameseVoices[voice]) || (input.Language == "en" && !pdfVoices[voice]) {
 			return fmt.Errorf("Hãy chọn giọng cho từng người nói")
 		}
 	}
-	if total > 60000 {
-		return fmt.Errorf("Nội dung tối đa 60.000 ký tự; hãy chia PDF thành các phần nhỏ")
+	if total > 1_200_000 {
+		return fmt.Errorf("Nội dung tối đa 1.200.000 ký tự")
 	}
 	return nil
 }
 
+// Bound each audio job independently of the size of the uploaded document.
+func splitPDFSpeech(turns []pdfTurn) [][]pdfTurn {
+	parts := [][]pdfTurn{}
+	current := []pdfTurn{}
+	size := 0
+	for _, turn := range turns {
+		n := len([]rune(turn.Text))
+		if len(current) > 0 && (size+n > 20000 || len(current) >= 250) {
+			parts = append(parts, current)
+			current, size = nil, 0
+		}
+		current = append(current, turn)
+		size += n
+	}
+	if len(current) > 0 {
+		parts = append(parts, current)
+	}
+	return parts
+}
+
 func registerPDFRoutes(mux *http.ServeMux, db *pgxpool.Pool, dir string, store *objectstore.Store) {
-	mux.HandleFunc("POST /api/pdf/preview", func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, 21<<20)
-		if err := r.ParseMultipartForm(2 << 20); err != nil {
-			http.Error(w, "PDF tối đa 20 MB", 400)
-			return
-		}
-		defer r.MultipartForm.RemoveAll()
-		src, h, err := r.FormFile("pdf")
-		if err != nil {
-			http.Error(w, "Chọn file PDF", 400)
-			return
-		}
-		defer src.Close()
-		if strings.ToLower(filepath.Ext(h.Filename)) != ".pdf" || h.Size > 20_000_000 {
-			http.Error(w, "Chọn PDF tối đa 20 MB", 400)
-			return
-		}
-		dir, err := os.MkdirTemp("", "pq-pdf-*")
-		if err != nil {
-			http.Error(w, "Không đọc được PDF", 500)
-			return
-		}
-		defer os.RemoveAll(dir)
-		path := filepath.Join(dir, "input.pdf")
-		file, err := os.Create(path)
-		if err != nil {
-			http.Error(w, "Không đọc được PDF", 500)
-			return
-		}
-		_, copyErr := io.Copy(file, src)
-		closeErr := file.Close()
-		if copyErr != nil || closeErr != nil {
-			http.Error(w, "Không đọc được PDF", 400)
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		defer cancel()
-		textPath := filepath.Join(dir, "text.txt")
-		// Read at most 51 pages; never silently truncate a longer PDF.
-		cmd := exec.CommandContext(ctx, "pdftotext", "-f", "1", "-l", "51", "-layout", "-enc", "UTF-8", path, textPath)
-		if err := cmd.Run(); err != nil {
-			http.Error(w, "Không đọc được PDF. Hãy chọn PDF không khóa và có lớp văn bản.", 400)
-			return
-		}
-		info, err := os.Stat(textPath)
-		if err != nil || info.Size() > 512000 {
-			http.Error(w, "Nội dung PDF quá dài; hãy chia thành các phần nhỏ", 400)
-			return
-		}
-		raw, err := os.ReadFile(textPath)
-		if err != nil {
-			http.Error(w, "Không đọc được nội dung PDF", 500)
-			return
-		}
-		pages := strings.Count(string(raw), "\f")
-		if pages > 50 {
-			http.Error(w, "PDF tối đa 50 trang; hãy chia thành các phần nhỏ", 400)
-			return
-		}
-		turns := parsePDFTurns(string(raw))
-		if len(turns) == 0 {
-			http.Error(w, "PDF không có văn bản đọc được. Bản đầu chưa hỗ trợ OCR cho PDF scan.", 400)
-			return
-		}
-		if len(turns) > 300 || len([]rune(string(raw))) > 60000 {
-			http.Error(w, "PDF quá dài; giới hạn 300 lượt đọc và 60.000 ký tự", 400)
-			return
-		}
-		var thumbnail []byte
-		prefix := filepath.Join(dir, "cover")
-		if err := exec.CommandContext(ctx, "pdftoppm", "-f", "1", "-singlefile", "-scale-to", "640", "-jpeg", path, prefix).Run(); err == nil {
-			if image, err := os.ReadFile(prefix + ".jpg"); err == nil && len(image) <= 250000 {
-				thumbnail = image
-			}
-		}
-		title := strings.TrimSuffix(filepath.Base(h.Filename), filepath.Ext(h.Filename))
-		jsonResponse(w, 200, map[string]any{"title": title, "filename": filepath.Base(h.Filename), "pages": pages, "turns": turns, "thumbnail": thumbnail})
-	})
-	mux.HandleFunc("POST /api/recordings/pdf", func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	registerPDFPreviewRoutes(mux, db, dir)
+	registerPDFSpeechPreview(mux)
+	registerTextPreview(mux)
+	registerAudioRegeneration(mux, db)
+	importSpeech := func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
 		var input pdfImport
 		if json.NewDecoder(r.Body).Decode(&input) != nil {
-			http.Error(w, "Dữ liệu PDF không hợp lệ", 400)
+			http.Error(w, "Dữ liệu nhập bài không hợp lệ", 400)
 			return
+		}
+		if r.URL.Path == "/api/recordings/text" {
+			turns, _, err := parseTextSpeech(input.Text, input.SkipSymbols)
+			if err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			if input.OriginalText == "" {
+				input.OriginalText = input.Text
+			}
+			if len([]rune(input.OriginalText)) > 1_200_000 || strings.ContainsRune(input.OriginalText, '\x00') {
+				http.Error(w, "Văn bản gốc không hợp lệ hoặc quá dài", 400)
+				return
+			}
+			input.Origin, input.ReviewedText = "text_tts", input.Text
+			input.Text, input.PreviewID, input.Thumbnail = "", "", nil
+			input.Turns = turns
+			input.Voices = map[string]string{"narrator": input.Voices["narrator"]}
+		} else {
+			input.Origin, input.OriginalText, input.ReviewedText, input.Text = "", "", "", ""
 		}
 		if err := validatePDFImport(&input); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		id, jobID := newID(), newID()
+		if input.PreviewID != "" {
+			var language string
+			if err := db.QueryRow(r.Context(), "SELECT language FROM pdf_previews WHERE id=$1 AND owner_id=$2 AND status='ready'", input.PreviewID, currentUser(r).ID).Scan(&language); err != nil || language != input.Language {
+				http.Error(w, "Bản PDF không hợp lệ; hãy tải lại", 400)
+				return
+			}
+		}
 		thumbnail := input.Thumbnail
 		input.Thumbnail = nil
-		payload, err := json.Marshal(map[string]any{"pdfTts": input})
-		if err != nil {
-			http.Error(w, "Dữ liệu không hợp lệ", 400)
-			return
-		}
+		parts := splitPDFSpeech(input.Turns)
+		ids, jobIDs := []string{}, []string{}
 		tx, err := db.Begin(r.Context())
 		if err != nil {
 			http.Error(w, "Không lưu được bài", 500)
 			return
 		}
 		defer tx.Rollback(r.Context())
-		if _, err = tx.Exec(r.Context(), "INSERT INTO sutras VALUES($1,$2,'en')", id, input.Title); err == nil {
-			_, err = tx.Exec(r.Context(), "INSERT INTO recordings(id,sutra_id,title,audio_file,source_url,status) VALUES($1,$1,$2,$3,'','processing')", id, input.Title, id+".mp3")
-		}
-		if err == nil && currentUser(r).ID != "" {
-			_, err = tx.Exec(r.Context(), "UPDATE recordings SET owner_id=$2 WHERE id=$1", id, currentUser(r).ID)
+		for index, turns := range parts {
+			id, jobID := newID(), newID()
+			ids, jobIDs = append(ids, id), append(jobIDs, jobID)
+			part := input
+			part.Turns = turns
+			if index > 0 {
+				part.OriginalText, part.ReviewedText = "", ""
+			}
+			if len(parts) > 1 {
+				part.Title = string([]rune(input.Title)[:min(len([]rune(input.Title)), 175)]) + fmt.Sprintf(" · Phần %d/%d", index+1, len(parts))
+			}
+			payload, e := json.Marshal(map[string]any{"pdfTts": part})
+			if e != nil {
+				err = e
+				break
+			}
+			if _, err = tx.Exec(r.Context(), "INSERT INTO sutras VALUES($1,$2,$3)", id, part.Title, part.Language); err == nil {
+				_, err = tx.Exec(r.Context(), "INSERT INTO recordings(id,sutra_id,title,audio_file,source_url,status) VALUES($1,$1,$2,$3,'','processing')", id, part.Title, id+".mp3")
+			}
+			if err == nil && currentUser(r).ID != "" {
+				_, err = tx.Exec(r.Context(), "UPDATE recordings SET owner_id=$2 WHERE id=$1", id, currentUser(r).ID)
+			}
+
+			if err == nil {
+				_, err = tx.Exec(r.Context(), "INSERT INTO processing_jobs(id,recording_id,kind,status,payload) VALUES($1,$2,'transcribe','queued',$3)", jobID, id, payload)
+			}
+
+			if err == nil && part.PreviewID != "" && index == 0 {
+				// Associate the source atomically so expiry cannot remove an imported PDF.
+				tag, e := tx.Exec(r.Context(), "UPDATE pdf_previews SET recording_id=$2 WHERE id=$1 AND owner_id=$3 AND language=$4 AND status='ready'", part.PreviewID, id, currentUser(r).ID, part.Language)
+				err = e
+				if err == nil && tag.RowsAffected() != 1 {
+					err = fmt.Errorf("Bản PDF đã hết hạn; hãy tải lại")
+				}
+			}
+			if err != nil {
+				break
+			}
 		}
 
-		if err == nil {
-			_, err = tx.Exec(r.Context(), "INSERT INTO processing_jobs(id,recording_id,kind,status,payload) VALUES($1,$2,'transcribe','queued',$3)", jobID, id, payload)
-		}
 		if err == nil {
 			err = tx.Commit(r.Context())
 		}
 		if err != nil {
 			log.Print(err)
-			http.Error(w, "Không lưu được bài PDF", 500)
+			http.Error(w, "Không lưu được bài đọc", 500)
 			return
 		}
-		if len(thumbnail) > 0 {
-			path := filepath.Join(dir, id+".thumbnail.jpg")
-			if err := os.WriteFile(path, thumbnail, 0640); err != nil {
-				log.Printf("PDF thumbnail: %v", err)
-			} else if store != nil {
-				if err := uploadAsset(r.Context(), db, store, id, "thumbnails", path, "image/jpeg", ".jpg"); err != nil {
-					log.Printf("PDF thumbnail upload will be retried: %v", err)
+		for _, id := range ids {
+			if len(thumbnail) > 0 {
+				path := filepath.Join(dir, id+".thumbnail.jpg")
+				if err := os.WriteFile(path, thumbnail, 0640); err != nil {
+					log.Printf("PDF thumbnail: %v", err)
+				} else if store != nil {
+					if err := uploadAsset(r.Context(), db, store, id, "thumbnails", path, "image/jpeg", ".jpg"); err != nil {
+						log.Printf("PDF thumbnail upload will be retried: %v", err)
+					}
 				}
 			}
 		}
-		jsonResponse(w, 202, map[string]string{"recordingId": id, "jobId": jobID})
-	})
+		response := map[string]any{"recordingId": ids[0], "jobId": jobIDs[0]}
+		if len(ids) > 1 {
+			response["recordingIds"] = ids
+		}
+		jsonResponse(w, 202, response)
+	}
+	mux.HandleFunc("POST /api/recordings/pdf", importSpeech)
+	mux.HandleFunc("POST /api/recordings/text", importSpeech)
 }

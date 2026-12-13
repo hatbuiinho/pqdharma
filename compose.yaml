@@ -7,6 +7,7 @@ services:
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:3000}
+      PDF_OCR_WORKERS: ${PDF_OCR_WORKERS:-1}
       UPLOAD_DIR: /uploads
       S3_ENDPOINT: ${S3_ENDPOINT:-}
       S3_BUCKET: ${S3_BUCKET:-pqdharma}
@@ -39,6 +40,7 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY:-}
       S3_REGION: ${S3_REGION:-us-east-1}
       TTS_ORIGIN: http://pq-dharma-tts:8000
+      TTS_VI_ORIGIN: http://pq-dharma-tts-vi:8000
       WHISPER_MODEL: ${WHISPER_MODEL:-small.en}
       CPU_THREADS: ${CPU_THREADS:-2}
     volumes:
@@ -70,6 +72,22 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+  tts-vi:
+    container_name: pq-dharma-tts-vi
+    build: ./tts-vi
+    environment:
+      CPU_THREADS: ${TTS_VI_CPU_THREADS:-3}
+    volumes:
+      - tts_vi_models:/models
+    restart: unless-stopped
+    networks: [nginx_network]
+    cpus: "${TTS_VI_CPUS:-3}"
+    mem_limit: ${TTS_VI_MEMORY:-4g}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
   web:
     container_name: pq-dharma-web
     build: ./fe
@@ -86,6 +104,7 @@ volumes:
   audio_uploads:
   speech_models:
   tts_models:
+  tts_vi_models:
 
 networks:
   nginx_network:

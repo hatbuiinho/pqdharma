@@ -80,32 +80,59 @@ Build output lives in ignored `be/tmp/`. Production Docker builds are unchanged.
 
 ## Import a PDF and create local speech
 
-Choose **Nhập bài → PDF → Audio**, upload an English PDF with a text layer,
-review/edit the extracted turns, choose voices, reading speed and the pause
-between turns, then choose **Tạo audio từ PDF**. Speaker labels `Woman:`,
-`Man:` and `Narrator:` select voices and are not spoken. Unlabelled text uses
-one narrator. Wrapped lines and page breaks are joined; review page numbers,
-headers and footers before submitting. Scanned/encrypted PDFs need conversion
-outside the app first; this release does not perform OCR. Limits: 20 MB,
-50 pages, 300 turns, 4,000 characters per turn and 60,000 characters total.
+Choose **Nhập bài → PDF → Audio**, select **Tiếng Việt** (default) or **Tiếng Anh**,
+and upload a PDF. Text pages are extracted directly; scanned or unreadable pages
+use local Tesseract OCR (`vie+eng` for Vietnamese). Extraction runs one document at
+a time in a durable PostgreSQL queue. Progress is available by page; reopening
+**Nhập bài** restores the latest unsubmitted PDF from the last seven days, including
+after an API restart. Review edits in the browser are not saved until submitting.
+Use **Xem PDF gốc** to compare the text with the source. Review accents, columns,
+headers and page numbers before creating speech. Limits: 20 MB, 50 pages,
+300 turns, 4,000 characters per turn and 60,000 characters total.
 
-The private `tts` service runs Kokoro-82M v1.0 INT8 with ONNX Runtime on CPU.
-Six English voices are available (British and American); default dialogue uses
-Emma and George. On the first synthesis it downloads approximately 121 MB of
-model/voice files from the upstream release into `tts_models`. After these
-assets are cached, synthesis does not send document text to any external API.
-The worker checkpoints each generated turn in `audio_uploads`, joins the turns
-into a 192 kbps MP3, and aligns the reviewed text with WhisperX before creating
-IPA. It does not transcribe the synthetic speech. Failed jobs can be retried
-without regenerating completed turns. Audio/source provenance uses the same
-local/MinIO storage path as other recordings. A thumbnail of the first page appears on the library card. The original PDF is used only for
-preview and is not retained; the reviewed text and voice settings are retained
-in the durable job and generated source metadata.
+Choose a voice, speed and pause, use **Nghe thử đoạn đầu**, then **Tạo audio từ PDF**.
+Vietnamese uses a private **VieNeu-TTS v3 Turbo** ONNX FP32 CPU container with
+Mai Anh and Hải Đăng preset voices. The server's Xeon has AVX2 but no VNNI, so
+INT8 is deliberately avoided. Defaults: three CPU threads, a three-CPU quota and
+4 GiB RAM. Models download on first use into `tts_vi_models`; cached model assets
+are reused. Document text is sent only to the private local synthesis service.
 
-TTS defaults to two CPUs/threads and a 2 GiB container memory limit. Configure
-`TTS_CPUS`, `TTS_CPU_THREADS` and `TTS_MEMORY` for the deployment. One background
-worker processes recordings sequentially. This first version targets English;
-other document languages and voice cloning are not supported.
+English keeps Kokoro-82M v1.0 INT8 and its existing six British/American voices.
+Speaker labels `Woman:`, `Man:` and `Narrator:` select English voices and are not
+spoken. Vietnamese text retains paragraph boundaries. A Vietnamese wav2vec2 CTC model
+(`nguyenvulebinh/wav2vec2-base-vietnamese-250h`) aligns whitespace-separated words to
+the synthesized audio, allowing word highlighting, seeking and looping. Long
+paragraphs use bounded audio inference windows without adding audible cuts.
+Words without acoustic anchors retain their source text and are explicitly marked
+as estimated. Vietnamese alignment assets are cached in `speech_models`.
+Vietnamese does not generate English IPA. English alignment and IPA behavior are
+unchanged. Using **Sửa lời → Lưu & căn lại** later changes the words
+displayed against the existing audio; that action does not resynthesize audio.
+
+For recordings created from Text/PDF, open **Chỉnh lời → Sửa từ & tạo lại câu**.
+Tap the incorrect word to select its sentence, edit the sentence, optionally choose
+**Nghe thử câu đã sửa**, then **Tạo lại câu này**. Only that sentence is synthesized
+with the original turn's voice and speed. Cuts use detected silence between
+sentences, rather than word highlight endpoints, to remove the old word's audible
+tail. If there is no safe pause, choose **Chọn cả đoạn** and edit the full turn.
+FFmpeg joins it to the surrounding audio;
+the containing turn is realigned, and later turns and word times shift by the
+duration difference. Audio, transcript, duration and the MinIO asset pointer switch
+in one database transaction after processing succeeds. Failures keep the current
+recording playable and support retry. The reviewed source retains corrections for
+later regeneration. MP3/YouTube imports and the sample do not support this operation.
+Joining re-encodes the MP3; speech outside the chosen sentence is not synthesized.
+
+Speech jobs checkpoint each turn, join 192 kbps MP3 with FFmpeg, and retain reviewed
+text, language, voice settings and provenance. Failed speech jobs resume completed
+turns. Audio follows existing local/MinIO storage settings. Original PDFs remain
+in the persistent local `audio_uploads` volume, including when MinIO is enabled;
+back up that volume to retain source documents. Unsubmitted previews expire after
+seven days; imported source PDFs are retained. OCR scratch images and completed
+speech WAV caches are removed. OCR failures can be retried by uploading again.
+
+Apply with `docker compose up -d --build api transcriber tts-vi web`. See
+[deployment and validation notes](docs/vietnamese-pdf.md).
 
 ## Import an MP3
 
@@ -250,3 +277,53 @@ with `form={formId}` so Enter and native validation continue to work. Set `busy`
 while saving to block dismissal. Put unsaved-change checks in `onrequestclose`.
 The component handles Escape, native modal focus, viewport sizing, and the mobile
 keyboard through `visualViewport`. Avoid separate scroll containers around it.
+
+## Recording sharing roles
+
+In **Chia sẻ**, owners select existing accounts, assign **Người xem** (default)
+or **Người chỉnh sửa**, and save. Owners can change or remove grants at any time.
+Viewers can listen and read. Editors can rename recordings, edit transcript segments,
+generate/change IPA, and retry failed processing. Only owners can manage sharing,
+change visibility, delete, or restore. Public links grant viewing only; explicit
+editor grants still apply to signed-in recipients and appear under **Được chia sẻ**.
+Existing grants migrate to `viewer` when the API starts.
+
+`GET /api/recordings/{id}/access` returns `role`, `canEdit`, `canManageAccess`,
+and `canDelete`; only owners receive the recipient list with each recipient's `role`.
+Owners update access using `PATCH` with
+`{"visibility":"shared","users":[{"userId":"…","role":"editor"}]}`.
+The legacy `emails` payload remains supported and grants viewer access.
+
+### Import pasted text or TXT
+
+Choose **Nhập bài → Văn bản**, paste text or select a UTF-8 `.txt` file (up to
+5 MB and 1,200,000 characters), then edit the content. **Kiểm tra văn bản** reports
+speech chunks, audio parts, and skipped symbol-only lines. Recheck after editing.
+Choose Vietnamese or English, one voice, speed, and pause length; listen to a short
+preview, then create audio. Paragraph order and spelling are retained. Long text
+is split into bounded jobs, and retries reuse synthesized chunks.
+
+`POST /api/text/preview` accepts `text` and `skipSymbols`. Authenticated
+`POST /api/recordings/text` additionally accepts `title`, `filename`, `language`,
+`voices.narrator`, `speed`, and `gap`. It uses the existing durable TTS queue.
+The confirmed full input is retained in the first part's job/source metadata;
+all parts retain their exact spoken text.
+
+Vietnamese narration offers eight voices: Thiền Tâm Đức, Thiện Minh, Ngọc Huyền,
+Ngọc Linh, Mỹ Duyên, Đức Trí, Mai Anh, and Hải Đăng. New imports default to
+Thiền Tâm Đức and a 0.15-second extra pause. Text and Vietnamese PDF extraction
+keep paragraphs together (up to 4,000 characters). Longer paragraphs split only
+at sentence-ending punctuation, including ellipses and closing quotes. A sentence
+over 4,000 characters requires punctuation or a paragraph break before import. Existing recordings and queued jobs retain
+their selected voices and pauses. Use **Nghe thử đoạn đầu** to compare voices.
+
+### Regenerate saved TTS audio
+
+In the library, choose **⋯ Quản lý → Tạo lại audio** for a text/PDF speech recording.
+Review the saved text, choose a voice, speed and extra pause, and listen to a sample.
+**Tạo bản audio mới** creates a separate private recording using current splitting
+rules; the original stays available for comparison. Only the selected book part is
+loaded. Multi-speaker PDFs retain their individual turns and voice assignments.
+Owners and shared editors can load the source via
+`GET /api/recordings/{id}/audio-source`; viewers cannot. MP3/YouTube imports without
+a saved TTS source display an explanation instead of offering regeneration.

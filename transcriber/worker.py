@@ -20,6 +20,8 @@ THREADS = int(os.environ.get('CPU_THREADS', '2'))
 asr_model = None
 align_model = None
 align_metadata = None
+vi_align_model = None
+vi_align_metadata = None
 
 
 def state(db, job_id, status, progress=1, message='Đang chuẩn bị audio'):
@@ -42,13 +44,15 @@ class JobProgress:
 
 
 def process(db, job):
-    global asr_model, align_model, align_metadata
+    global asr_model, align_model, align_metadata, vi_align_model, vi_align_metadata
+    vietnamese = job.get('language') == 'vi' or job['payload'].get('pdfTts', {}).get('language') == 'vi'
     import torch
     import whisperx
-    from faster_whisper import WhisperModel
+    torch.set_num_threads(THREADS)
+    if not vietnamese:
+        from faster_whisper import WhisperModel
 
     progress = JobProgress(db, job['id'])
-    torch.set_num_threads(THREADS)
     if job['recording_id'] == 'sample':
         path = Path('/sample') / Path(job['audio_file']).name
     else:
@@ -59,7 +63,11 @@ def process(db, job):
             storage.restore(db, job['recording_id'], 'audio', path)
         if not path.with_suffix('.source.json').is_file():
             storage.restore(db, job['recording_id'], 'source', path.with_suffix('.source.json'))
+    replacement = bool(job['payload'].get('resynthesize'))
     source = {}
+    if replacement:
+        from sentence_audio import prepare_sentence_audio
+        path, source = prepare_sentence_audio(path, job, progress)
     if job['kind'] == 'transcribe' and job['payload'].get('pdfTts'):
         from pdf_tts import prepare_pdf_audio
         source = prepare_pdf_audio(path, job['payload']['pdfTts'], progress)
@@ -69,7 +77,7 @@ def process(db, job):
     if not path.is_file():
         raise ValueError('Không tìm thấy file audio')
     retained_cache = set()
-    if storage.client:
+    if storage.client and not replacement:
         storage.publish(db, job['recording_id'], 'audio', path, 'audio/mpeg', '.mp3')
         for kind, suffix, mime, extension in [
             ('source', '.source.json', 'application/json', '.json'),
@@ -88,11 +96,16 @@ def process(db, job):
     progress.report(2, 'Đang đọc audio')
     audio = whisperx.load_audio(str(path))
     duration = len(audio) / 16000
-    db.execute('UPDATE recordings SET duration_ms=%s WHERE id=%s',
-               (round(duration * 1000), job['recording_id']))
+    if replacement:
+        if duration > 14400:
+            raise ValueError('Audio vượt quá giới hạn 4 giờ')
+        job['payload']['durationMs'] = round(duration * 1000)
+    else:
+        db.execute('UPDATE recordings SET duration_ms=%s WHERE id=%s',
+                   (round(duration * 1000), job['recording_id']))
     if source.get('segments'):
         transcript = source['segments']
-        progress.report(70, 'Đã có lời tiếng Anh; chuẩn bị căn thời gian')
+        progress.report(70, 'Đã có lời; chuẩn bị mốc thời gian')
     elif job['kind'] == 'transcribe':
         state(db, job['id'], 'transcribing', 5, 'Chuẩn bị nhận dạng tiếng Anh')
         if asr_model is None:
@@ -115,13 +128,22 @@ def process(db, job):
         p = job['payload']
         transcript = [{'start': p['startMs']/1000, 'end': p['endMs']/1000, 'text': p['text']}]
     alignment_start = 70 if job['kind'] == 'transcribe' else 5
-    state(db, job['id'], 'aligning', alignment_start, 'Chuẩn bị căn thời gian từng từ')
-    if align_model is None:
+    state(db, job['id'], 'aligning', alignment_start, 'Chuẩn bị căn thời gian từng chữ tiếng Việt' if vietnamese else 'Chuẩn bị căn thời gian từng từ')
+    if not vietnamese and align_model is None:
         progress.report(alignment_start, 'Đang tải hoặc khởi tạo mô hình căn thời gian (lần đầu có thể lâu hơn)')
         logging.info('Loading English word alignment model')
         align_model, align_metadata = whisperx.load_align_model(language_code='en', device='cpu')
-    progress.report(alignment_start, 'Đang căn thời gian từng từ')
-    if job['payload'].get('pdfTts'):
+    progress.report(alignment_start, 'Đang căn thời gian từng chữ tiếng Việt' if vietnamese else 'Đang căn thời gian từng từ')
+    if vietnamese:
+        from vietnamese_alignment import WindowedCTCModel, align_vietnamese
+        if vi_align_model is None:
+            progress.report(alignment_start, 'Đang khởi tạo mô hình căn từng chữ tiếng Việt (lần đầu có thể lâu hơn)')
+            loaded, vi_align_metadata = whisperx.load_align_model(
+                language_code='vi', device='cpu', model_name='nguyenvulebinh/wav2vec2-base-vietnamese-250h', model_dir='/models/vietnamese-alignment')
+            vi_align_model = WindowedCTCModel(loaded)
+        result = align_vietnamese(transcript, audio, vi_align_model, vi_align_metadata, progress, whisperx.align)
+        aligned = {'segments': []}
+    elif job['payload'].get('pdfTts'):
         # WhisperX splits at sentence boundaries. Align each speaker turn separately
         # and reunite its words so a dialogue turn stays one player segment.
         from pdf_tts import align_pdf_turns
@@ -139,7 +161,9 @@ def process(db, job):
     for segment in aligned['segments']:
         for word in segment.get('words', []):
             word['estimated'] = word.get('score') is None
-    if job['kind'] == 'edit':
+    if vietnamese:
+        pass
+    elif job['kind'] == 'edit':
         # WhisperX can split at punctuation; gather words within original segment bounds.
         words = [w for s in aligned['segments'] for w in s.get('words', [])]
         p = job['payload']
@@ -148,14 +172,24 @@ def process(db, job):
                                     p['startMs'], p['endMs'])]
     else:
         result = normalize_segments(aligned['segments'])
-    db.execute("UPDATE processing_jobs SET result=%s,status='aligned',progress=90,progress_message='Căn thời gian xong, chuẩn bị tạo IPA',error='',updated_at=now() WHERE id=%s",
+    if replacement:
+        from sentence_audio import stage_asset
+        stage_asset(db, storage, job, path)
+        db.execute('UPDATE processing_jobs SET payload=%s WHERE id=%s', (Jsonb(job['payload']), job['id']))
+    db.execute("UPDATE processing_jobs SET result=%s,status='aligned',progress=90,progress_message='Đang hoàn tất dữ liệu lời',error='',updated_at=now() WHERE id=%s",
                (Jsonb(result), job['id']))
     logging.info('job %s: alignment complete (%d segments)', job['id'], len(result))
-    if job['payload'].get('pdfTts'):
+    if replacement:
+        from sentence_audio import clean_sentence_cache
+        try:
+            clean_sentence_cache(path, job['id'])
+        except OSError:
+            logging.warning('Could not clean sentence cache for %s', job['id'])
+    elif job['payload'].get('pdfTts'):
         from pdf_tts import clean_pdf_cache
         clean_pdf_cache(path)
     # Every removed file has been verified and registered in PostgreSQL above.
-    if storage.client and job['recording_id'] != 'sample':
+    if storage.client and not replacement and job['recording_id'] != 'sample':
         for cached in [path, path.with_suffix('.source.json'), path.with_suffix('.captions.json3'),
                        path.with_suffix('.thumbnail.jpg')]:
             if cached in retained_cache:
@@ -204,8 +238,9 @@ def run():
                 next_thumbnails = time.monotonic()
                 while True:
                     with db.transaction():
-                        job = db.execute("""SELECT j.*,r.audio_file FROM processing_jobs j
+                        job = db.execute("""SELECT j.*,r.audio_file,s.language FROM processing_jobs j
                             JOIN recordings r ON r.id=j.recording_id
+                            JOIN sutras s ON s.id=r.sutra_id
                             WHERE j.status='queued' AND j.kind IN ('transcribe','edit') ORDER BY j.created_at
                             FOR UPDATE OF j SKIP LOCKED LIMIT 1""").fetchone()
                         if job:

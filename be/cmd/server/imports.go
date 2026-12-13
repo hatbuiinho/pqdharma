@@ -177,7 +177,11 @@ func registerImportRoutes(mux *http.ServeMux, db *pgxpool.Pool, dir string, stor
 	mux.HandleFunc("PATCH /api/recordings/{id}/segments/{segment}", func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 		var input struct {
-			Text string `json:"text"`
+			Text         string `json:"text"`
+			Resynthesize bool   `json:"resynthesize"`
+			FirstToken   int    `json:"firstToken"`
+			LastToken    int    `json:"lastToken"`
+			Revision     *int   `json:"revision"`
 		}
 		if json.NewDecoder(r.Body).Decode(&input) != nil || strings.TrimSpace(input.Text) == "" || len([]rune(input.Text)) > 4000 {
 			http.Error(w, "Đoạn lời cần từ 1 đến 4000 ký tự", 400)
@@ -199,6 +203,21 @@ func registerImportRoutes(mux *http.ServeMux, db *pgxpool.Pool, dir string, stor
 			return
 		}
 		payload, _ := json.Marshal(map[string]any{"segmentId": segmentID, "text": strings.TrimSpace(input.Text), "startMs": start, "endMs": end})
+		if input.Revision != nil && *input.Revision != revision {
+			http.Error(w, "Lời đã thay đổi; hãy tải lại trước khi sửa", 409)
+			return
+		}
+		if input.Resynthesize {
+			if input.Revision == nil {
+				http.Error(w, "Thiếu phiên bản lời", 400)
+				return
+			}
+			payload, err = sentencePayload(r.Context(), db, id, segmentID, input.Text, input.FirstToken, input.LastToken)
+			if err != nil {
+				http.Error(w, err.Error(), 422)
+				return
+			}
+		}
 		jobID := newID()
 		_, err = db.Exec(r.Context(), "INSERT INTO processing_jobs(id,recording_id,kind,status,payload,base_revision) VALUES($1,$2,'edit','queued',$3,$4)", jobID, id, payload, revision)
 		if err != nil {
@@ -278,7 +297,12 @@ func finishJob(ctx context.Context, db *pgxpool.Pool, g phonetics.Generator, id,
 		return err
 	}
 	var edited struct {
-		SegmentID string `json:"segmentId"`
+		SegmentID    string          `json:"segmentId"`
+		Resynthesize bool            `json:"resynthesize"`
+		OldEnd       int             `json:"oldEndMs"`
+		AudioFile    string          `json:"audioFile"`
+		Duration     int             `json:"durationMs"`
+		Asset        json.RawMessage `json:"audioAsset"`
 	}
 	if kind == "edit" {
 		if err = json.Unmarshal(payload, &edited); err != nil {
@@ -311,8 +335,10 @@ func finishJob(ctx context.Context, db *pgxpool.Pool, g phonetics.Generator, id,
 		}
 		return err
 	}
-	if _, err = g.Enrich(ctx, &candidate); err != nil {
-		return err
+	if candidate.Language != "vi" {
+		if _, err = g.Enrich(ctx, &candidate); err != nil {
+			return err
+		}
 	}
 	if _, err = db.Exec(ctx, "UPDATE processing_jobs SET progress=99,progress_message='Đang lưu lời và phiên âm',updated_at=now() WHERE id=$1 AND status='phonetics'", jobID); err != nil {
 		return err
@@ -342,13 +368,13 @@ func finishJob(ctx context.Context, db *pgxpool.Pool, g phonetics.Generator, id,
 			if err = tx.QueryRow(ctx, "SELECT start_ms,end_ms FROM segments WHERE id=$1 AND recording_id=$2", segmentID, id).Scan(&oldStart, &oldEnd); err != nil {
 				return err
 			}
-			if segment.StartMs != oldStart || segment.EndMs != oldEnd {
+			if segment.StartMs != oldStart || (!edited.Resynthesize && segment.EndMs != oldEnd) || (edited.Resynthesize && oldEnd != edited.OldEnd) {
 				return fmt.Errorf("edited segment boundary changed")
 			}
 			if _, err = tx.Exec(ctx, "DELETE FROM tokens WHERE segment_id=$1", segmentID); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx, "UPDATE segments SET text=$1 WHERE id=$2", segment.Text, segmentID)
+			_, err = tx.Exec(ctx, "UPDATE segments SET text=$1,end_ms=$3 WHERE id=$2", segment.Text, segmentID, segment.EndMs)
 		} else {
 			_, err = tx.Exec(ctx, "INSERT INTO segments VALUES($1,$2,$3,$4,$5,$6)", segmentID, id, i, segment.StartMs, segment.EndMs, segment.Text)
 		}
@@ -378,16 +404,51 @@ func finishJob(ctx context.Context, db *pgxpool.Pool, g phonetics.Generator, id,
 			}
 		}
 	}
+	if edited.Resynthesize {
+		if edited.AudioFile == "" || filepath.Base(edited.AudioFile) != edited.AudioFile || edited.Duration <= 0 {
+			return fmt.Errorf("invalid replacement audio")
+		}
+		delta := candidate.Segments[0].EndMs - edited.OldEnd
+		if _, err = tx.Exec(ctx, `UPDATE tokens SET start_ms=start_ms+$3,end_ms=end_ms+$3 WHERE segment_id IN (SELECT id FROM segments WHERE recording_id=$1 AND start_ms >= $2 AND id<>$4)`, id, edited.OldEnd, delta, edited.SegmentID); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE segments SET start_ms=start_ms+$3,end_ms=end_ms+$3 WHERE recording_id=$1 AND start_ms >= $2 AND id<>$4`, id, edited.OldEnd, delta, edited.SegmentID); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, "UPDATE recordings SET audio_file=$2,duration_ms=$3 WHERE id=$1", id, edited.AudioFile, edited.Duration); err != nil {
+			return err
+		}
+		if len(edited.Asset) > 0 && string(edited.Asset) != "null" {
+			var asset struct {
+				ObjectKey   string `json:"object_key"`
+				ContentType string `json:"content_type"`
+				Size        int64  `json:"size_bytes"`
+				SHA         string `json:"sha256"`
+			}
+			if err = json.Unmarshal(edited.Asset, &asset); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `INSERT INTO recording_assets(recording_id,kind,object_key,content_type,size_bytes,sha256) VALUES($1,'audio',$2,$3,$4,$5) ON CONFLICT(recording_id,kind) DO UPDATE SET object_key=EXCLUDED.object_key,content_type=EXCLUDED.content_type,size_bytes=EXCLUDED.size_bytes,sha256=EXCLUDED.sha256,updated_at=now()`, id, asset.ObjectKey, asset.ContentType, asset.Size, asset.SHA); err != nil {
+				return err
+			}
+		}
+	}
 	if kind == "transcribe" {
 		if _, err = tx.Exec(ctx, "DELETE FROM recording_ipa_versions WHERE recording_id=$1", id); err != nil {
 			return err
 		}
 	}
-	if _, err = tx.Exec(ctx, "INSERT INTO recording_ipa_versions(recording_id,voice,revision) VALUES($1,$2,$3) ON CONFLICT(recording_id,voice) DO UPDATE SET revision=EXCLUDED.revision,generated_at=now()", id, g.Voice, revision+1); err != nil {
-		return err
+	if candidate.Language != "vi" {
+		if _, err = tx.Exec(ctx, "INSERT INTO recording_ipa_versions(recording_id,voice,revision) VALUES($1,$2,$3) ON CONFLICT(recording_id,voice) DO UPDATE SET revision=EXCLUDED.revision,generated_at=now()", id, g.Voice, revision+1); err != nil {
+			return err
+		}
 	}
 	// Unchanged words keep both accents, but other versions require completion after a text edit.
-	if _, err = tx.Exec(ctx, "UPDATE recordings SET status='ready',revision=revision+1,default_ipa_voice=$2 WHERE id=$1", id, g.Voice); err != nil {
+	var defaultVoice any = g.Voice
+	if candidate.Language == "vi" {
+		defaultVoice = nil
+	}
+	if _, err = tx.Exec(ctx, "UPDATE recordings SET status='ready',revision=revision+1,default_ipa_voice=$2 WHERE id=$1", id, defaultVoice); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, "UPDATE processing_jobs SET status='ready',progress=100,progress_message='Hoàn tất',error='',updated_at=now() WHERE id=$1", jobID); err != nil {

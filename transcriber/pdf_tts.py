@@ -20,7 +20,9 @@ def prepare_pdf_audio(path, specification, progress):
     directory = path.parent / (path.stem + '.tts-cache')
     directory.mkdir(exist_ok=True)
     turns = specification['turns']
-    origin = os.environ.get('TTS_ORIGIN', 'http://pq-dharma-tts:8000').rstrip('/')
+    language = specification.get('language', 'en')
+    origin = os.environ.get('TTS_VI_ORIGIN', 'http://pq-dharma-tts-vi:8000') if language == 'vi' else os.environ.get('TTS_ORIGIN', 'http://pq-dharma-tts:8000')
+    origin = origin.rstrip('/')
     output_path = directory / 'joined.wav'
     segments, position = [], 0
     rate = None
@@ -29,7 +31,8 @@ def prepare_pdf_audio(path, specification, progress):
             for i, turn in enumerate(turns):
                 progress.report(2 + 58*i/len(turns), f'Đang tạo giọng đọc local · lượt {i+1}/{len(turns)}')
                 request_data = {'text': turn['text'], 'voice': specification['voices'][turn['speaker']],
-                                'speed': specification['speed']}
+                                'speed': specification['speed'], 'language': language,
+                                'modelVersion': 'vieneu-3.8.3-fp32' if language == 'vi' else 'kokoro-v1'}
                 key = hashlib.sha256(json.dumps(request_data, sort_keys=True).encode()).hexdigest()
                 cached = directory / (key + '.wav')
                 if not cached.is_file():
@@ -73,7 +76,7 @@ def prepare_pdf_audio(path, specification, progress):
                         '-codec:a', 'libmp3lame', '-b:a', '192k', str(temporary_mp3)], check=True, timeout=300)
         if temporary_mp3.stat().st_size > 200_000_000:
             raise ValueError('Audio vượt quá 200 MB; hãy chia nội dung thành các phần nhỏ')
-        source = {'origin': 'pdf_tts', 'model': 'Kokoro-82M-v1.0-int8', 'fingerprint': fingerprint,
+        source = {'origin': specification.get('origin', 'pdf_tts'), 'originalText': specification.get('originalText', ''), 'reviewedText': specification.get('reviewedText', ''), 'language': language, 'model': 'VieNeu-v3-Turbo-fp32-sdk3.8.3' if language == 'vi' else 'Kokoro-82M-v1.0-int8', 'fingerprint': fingerprint,
                   'filename': specification.get('filename', ''), 'voices': specification['voices'],
                   'speed': specification['speed'], 'gap': specification['gap'], 'segments': segments}
         temporary_source = directory / 'source.json'

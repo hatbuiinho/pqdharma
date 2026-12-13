@@ -46,6 +46,21 @@ class PDFSpeechTest(unittest.TestCase):
                 self.assertEqual(prepare_pdf_audio(path, spec, Progress()), result)
                 self.assertEqual(len(requests), 3)
 
+    def test_text_import_preserves_original_source(self):
+        text = 'Nam mô Phật.\n\n_—\nĐây là đoạn hai.'
+        spec = {'origin': 'text_tts', 'originalText': text, 'reviewedText': 'Nam mô Phật.', 'language': 'vi',
+                'turns': [{'speaker': 'narrator', 'text': 'Nam mô Phật.'}],
+                'voices': {'narrator': 'vi_hai_dang'}, 'speed': 1, 'gap': .5}
+        def encode(args, **_):
+            Path(args[-1]).write_bytes(b'mock encoded audio')
+        with tempfile.TemporaryDirectory() as directory, patch('urllib.request.urlopen', return_value=io.BytesIO(wav_bytes())), patch('subprocess.run', side_effect=encode):
+            path = Path(directory) / 'recording.mp3'
+            result = prepare_pdf_audio(path, spec, Progress())
+            self.assertEqual(result['origin'], 'text_tts')
+            self.assertEqual(result['originalText'], text)
+            self.assertEqual(result['reviewedText'], 'Nam mô Phật.')
+            self.assertEqual(json.loads(path.with_suffix('.source.json').read_text())['originalText'], text)
+
     def test_sentence_splits_keep_the_original_speaker_turn(self):
         turns=[{'start': 0, 'end': 3, 'speaker': 'woman', 'text': 'Hello. Welcome!'},
                {'start': 3.5, 'end': 5, 'speaker': 'man', 'text': 'Thanks.'}]

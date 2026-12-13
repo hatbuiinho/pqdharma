@@ -104,10 +104,11 @@ func authMiddleware(db *pgxpool.Pool, next http.Handler) http.Handler {
 		if strings.HasPrefix(path, prefix) {
 			parts := strings.Split(strings.TrimPrefix(path, prefix), "/")
 			id, _ := url.PathUnescape(parts[0])
-			if id != "youtube" && id != "pdf" && id != "" {
-				var owner, visibility string
+			if id != "youtube" && id != "pdf" && id != "text" && id != "" {
+				var owner, visibility, role string
 				var deleted, shared bool
-				err := db.QueryRow(r.Context(), `SELECT COALESCE(owner_id,''),visibility,deleted_at IS NOT NULL,EXISTS(SELECT 1 FROM recording_shares WHERE recording_id=r.id AND user_id=$2) FROM recordings r WHERE id=$1`, id, u.ID).Scan(&owner, &visibility, &deleted, &shared)
+				err := db.QueryRow(r.Context(), `SELECT COALESCE(owner_id,''),visibility,deleted_at IS NOT NULL,COALESCE((SELECT role FROM recording_shares WHERE recording_id=r.id AND user_id=$2),'') FROM recordings r WHERE id=$1`, id, u.ID).Scan(&owner, &visibility, &deleted, &role)
+				shared = role != ""
 				owns := u.ID != "" && owner == u.ID
 				restore := r.Method == "POST" && len(parts) == 2 && parts[1] == "restore"
 				allowed := owns || visibility == "public" || visibility == "shared" && shared
@@ -118,12 +119,13 @@ func authMiddleware(db *pgxpool.Pool, next http.Handler) http.Handler {
 					http.NotFound(w, r)
 					return
 				}
-				if len(parts) > 1 && parts[1] == "job" && !owns {
+				canEdit := owns || role == "editor" && visibility != "private"
+				if len(parts) > 1 && parts[1] == "job" && !canEdit {
 					jsonResponse(w, 200, map[string]any{"status": "ready", "progress": 100})
 					return
 				}
-				if r.Method != "GET" && r.Method != "HEAD" && !owns {
-					http.Error(w, "Chỉ chủ bài được chỉnh sửa", 403)
+				if r.Method != "GET" && r.Method != "HEAD" && !owns && !(canEdit && editorOperation(r.Method, parts)) {
+					http.Error(w, "Bạn không có quyền thực hiện thao tác này", 403)
 					return
 				}
 			}
@@ -312,4 +314,18 @@ func libraryScope(r *http.Request) string {
 		return "public"
 	}
 	return "mine"
+}
+
+// Editors may change content only; all other writes remain owner-only.
+func editorOperation(method string, parts []string) bool {
+	if len(parts) == 1 {
+		return method == "PATCH"
+	}
+	if len(parts) == 2 {
+		return (parts[1] == "retry" || parts[1] == "ipa") && method == "POST"
+	}
+	if len(parts) == 3 {
+		return method == "PATCH" && (parts[1] == "segments" || parts[1] == "ipa" && parts[2] == "default")
+	}
+	return false
 }
