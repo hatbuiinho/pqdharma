@@ -103,7 +103,7 @@ func comparable(phone string) string {
 	}, phone)
 	return strings.NewReplacer("ɹ", "r", "ɛ", "e", "ɡ", "g").Replace(phone)
 }
-func vowel(phone string) bool { return strings.ContainsAny(phone, "aeiouɑæʌɔɪɚɜəʊɒᵻɐ") }
+func vowel(phone string) bool { return strings.ContainsAny(phone, "aeiouɑæʌɔɪɚɝɜəʊɒᵻɐ") }
 func phoneCost(raw, reference string) int {
 	a, b := comparable(raw), comparable(reference)
 	if a == b {
@@ -201,14 +201,22 @@ func ReadableIPA(word string, p core.Phonetic, voice string) string {
 		return strings.Join(utterances, " ")
 	}
 	key := Key(word)
-	if key == "meditative" && (p.Source == "generated" || p.Source == "") {
-		if voice == "en-gb" {
-			return "ˈmedɪtətɪv"
+	if p.Source == "generated" || (p.Source == "" && voice == "") {
+		if pronunciation := reviewedIPA[key][voice]; pronunciation != "" {
+			return pronunciation
 		}
-		if voice == "en-us" || strings.Contains(p.Text, "eɪ") {
-			return "ˈmedɪteɪtɪv"
+		// Preserve the legacy display convention for the unlabelled sample.
+		if key == "meditative" && voice == "" {
+			if strings.Contains(p.Text, "eɪ") {
+				return reviewedIPA[key]["en-us"]
+			}
+			return reviewedIPA[key]["en-gb"]
 		}
-		return "ˈmedɪtətɪv"
+	}
+	if p.Source == "generated" && voice == "en-us" {
+		if pronunciation := americanDictionaryIPA(key); pronunciation != "" {
+			return pronunciation
+		}
 	}
 	atoms := ipaAtoms(p.Text)
 	bestCost := 1000
